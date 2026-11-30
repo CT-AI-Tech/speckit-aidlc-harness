@@ -81,13 +81,63 @@ Open only the `path` values of entries that survived Step 3 — typically 1-4 fi
 never the whole vertical. This is the only point where full guardrail prose enters
 context.
 
+## Step 4a — Run deterministic checks (`after_implement` hook only)
+
+Some guardrails declare `automated_checks` in their frontmatter/index entry — ids
+of scripts under `<harness_path>/checks/<guardrail-id>/` that mechanically
+re-verify part of that guardrail against the actual codebase, independent of your
+own reading of it. Only `before_constitution`/`after_plan`/`after_tasks` run before
+real application code reliably exists, so this step only applies **when the hook
+event that fired this command is `after_implement`**; skip it entirely otherwise.
+
+For each guardrail matched in Step 3 that lists a non-empty `automated_checks`,
+run:
+
+```
+node <harness_path>/tooling/compliance-checks/run-checks.js --harness <harness_path> --project <project_root> --guardrails <comma-separated matched guardrail ids with automated_checks>
+```
+
+`<project_root>` is the actual application code root the checks need to scan —
+for a split frontend/backend layout, run it once per root that could plausibly
+contain the checked access path (these particular checks look at server-side
+patient-data routes, so a `backend/` root; a future check targeting frontend code
+would need its own run against the frontend root). One invocation covers every
+guardrail id you pass, so batch all matched, check-bearing ids from Step 3 into
+one call rather than one call per guardrail.
+
+Parse the JSON array `run-checks.js` prints (one entry per guardrail id, each with
+a `checks` array). A check's `result` is first-class evidence, not a hint to
+mention in passing:
+
+- **`"fail"`**: treat this exactly as you would a binding violation found by your
+  own reading — feed it into Step 5's binding_tier handling. A binding guardrail
+  with a failing automated check is **always** blocking, regardless of how the
+  surrounding code otherwise reads to you; the entire point of a deterministic
+  check is that it is not subject to your interpretation.
+- **`"error"`** (the script itself couldn't run — no Node available, a bug in the
+  check, a bad path): report as a flagged note alongside the raw `message`, and
+  fall back to your own judgment-based evaluation for this guardrail's other
+  clauses. Never silently drop the guardrail, and never treat a broken check as a
+  pass.
+- **`"pass"`**: folds into this guardrail's finding as corroborating evidence (see
+  Step 6's `verification`/`check_results` fields below) — it does not by itself
+  clear every clause of a multi-part guardrail like `GR-HIPAA-SEC-001`, only the
+  specific clause that check covers.
+
+This step never fails the calling command on its own — if `run-checks.js` or
+`node` genuinely cannot be invoked in this environment, warn once and continue
+with the agent-only evaluation that was already happening before this step
+existed.
+
 ## Step 5 — Apply binding_tier
 
 - **`binding`**: treat as a hard constraint on the artifact being checked. If the
   constitution/plan/tasks/implementation conflicts with it, or the guardrail's
   "Agent Guidance" `MUST` items aren't satisfied, report it as a blocking finding.
-  If `block_on_binding: true` in the config, stop and ask the user to resolve each
-  blocking finding before the calling command's result is treated as final.
+  A failing automated check from Step 4a always counts as unsatisfied, regardless
+  of your own reading. If `block_on_binding: true` in the config, stop and ask the
+  user to resolve each blocking finding before the calling command's result is
+  treated as final.
 - **`advisory`**: report it as a flagged note. Never block on these.
 
 ## Step 6 — Record evidence
@@ -109,7 +159,9 @@ Also write/update a machine-readable sidecar at the same path with a `.json`
 extension — `<evidence_dir>/<feature-or-project-slug>/guardrails-applied.json` — a
 JSON array, one object per matched guardrail, same information as the markdown
 entry: `{"id", "title", "phase", "binding_tier", "applicability_tags", "finding",
-"status": "passed"|"flagged"|"blocked", "timestamp"}`. Replace the whole array each
+"status": "passed"|"flagged"|"blocked", "timestamp"}`, plus the optional
+`"verification"`/`"check_results"` fields described below Step 6's main field
+list. Replace the whole array each
 run with the current set of matched guardrails for this phase+slug (don't append
 duplicates across runs for the same phase). This is what a visual tooling surface
 reads instead of parsing the prose file — keep both in sync, but the JSON file is
@@ -150,6 +202,30 @@ second click. Leave any of these as `[]` when the guardrail is feature-wide,
 the attribution isn't knowable yet, or there's genuinely no artifact beyond
 your own judgment to cite — an empty array is the honest answer far more often
 than not.
+
+Two more fields, populated only when Step 4a actually ran a check for this
+guardrail (omit both entirely otherwise — their absence is itself meaningful:
+"this guardrail has no deterministic backing, it's agent judgment only"):
+
+- `"verification"`: `"automated"` when this guardrail's `status` was set or
+  confirmed by an automated check's result this run, `"llm"` when it's your own
+  judgment alone (the only option before Step 4a existed, and still the default
+  for every guardrail with no `automated_checks`). Never write `"automated"` for
+  a guardrail whose check genuinely didn't run this pass (environment couldn't
+  run `node`, wrong hook event, etc.) — that's exactly the dishonest overclaim
+  this field exists to prevent.
+- `"check_results"`: the array `run-checks.js` returned for this guardrail's
+  `id` this run, passed through as-is — `[{"check", "script", "result",
+  "message", "files"}, ...]`. This is what lets a reviewer (or the Journey
+  view) see *which specific* mechanical check ran and what it found, not just
+  that "some check" backs the status.
+
+When `verification` is `"automated"`, write `finding` from the check's own
+`message` rather than paraphrasing loosely — e.g. `"Automated check
+audit-call-present: all 1 patient-data access file(s) reference the audit
+writer (src/patients/patients-route.ts)."` A finding that quotes the check's
+actual output stays traceable back to it; a loose paraphrase can drift from
+what the script actually found.
 
 ## Step 6a — Emit the design plan graph (`after_plan` hook only)
 
@@ -260,13 +336,17 @@ Summarize in this shape, then continue (or stop, per Step 5):
 ## Compliance guardrails checked — <phase> phase, vertical: <vertical>
 
 **Binding** (must resolve before continuing):
-- [GR-XXX-001] <title> — <one-line finding>
+- [GR-XXX-001] <title> — <one-line finding> [script-verified]
 
 **Advisory** (flagged, not blocking):
 - [GR-XXX-002] <title> — <one-line finding>
 
 Evidence recorded: <evidence_dir>/<slug>/guardrails-applied.md
 ```
+
+Append `[script-verified]` only to a finding whose evidence entry has
+`verification: "automated"` this run — it's the one-glance signal that this
+particular line isn't just your own reading of the code.
 
 If nothing matched, say so in one line and continue — do not pad the output with
 irrelevant guardrails.
